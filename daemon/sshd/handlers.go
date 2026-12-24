@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/docker/docker/api/types/container"
 	"golang.org/x/crypto/ssh"
@@ -56,23 +57,20 @@ func (connCtx *SshConnContext) handleConnection(conn net.Conn, sshConfig *ssh.Se
 		// check
 		containerName := connCtx.deriveContainerName()
 		exists, _, _ := daemon.ContainerExists(connCtx.ServerContext.DockerClient, containerName)
-		reqsChan := make(chan *ssh.Request)
-		go func() {
-			defer close(reqsChan)
-		o:
-			for {
-				select {
-				case <-connCtx.context.Done():
-					break o
-				case req := <-reqs:
-					reqsChan <- req
-				}
-			}
-		}()
+		var initialRequests []*ssh.Request
 		if !exists {
-			if connCtx.initMenu(reqsChan) != nil {
+			var interactive, ok bool
+			initialRequests, interactive, ok = collectInitialRequests(reqs)
+			if !ok {
 				exitHandle()
 				return
+			}
+			if interactive {
+				ptyReq := initialRequests[len(initialRequests)-1]
+				if connCtx.initMenu(ptyReq) != nil {
+					exitHandle()
+					return
+				}
 			}
 		}
 		containerId, containerTemplate, err := connCtx.prepareSession()
@@ -83,6 +81,8 @@ func (connCtx *SshConnContext) handleConnection(conn net.Conn, sshConfig *ssh.Se
 		}
 
 		connCtx.registerEvents(containerTemplate, *containerId)
+		reqsChan := make(chan *ssh.Request)
+		go connCtx.feedRequests(reqsChan, initialRequests, reqs)
 		go connCtx.handleRequests(reqsChan)
 		connCtx.EventBus.Subscribe(ClientPipeBrokenEvent, func(_ string, _ *daemon.ServerEvent) {
 			exitHandle()
@@ -91,6 +91,52 @@ func (connCtx *SshConnContext) handleConnection(conn net.Conn, sshConfig *ssh.Se
 	}
 	// Non-session channel — clean up
 	exitHandle()
+}
+
+func collectInitialRequests(reqs <-chan *ssh.Request) (buffered []*ssh.Request, interactive bool, ok bool) {
+	for req := range reqs {
+		if req == nil {
+			return buffered, false, false
+		}
+		buffered = append(buffered, req)
+		switch req.Type {
+		case "pty-req":
+			return buffered, true, true
+		case "shell", "exec", "subsystem":
+			return buffered, false, true
+		}
+	}
+	return buffered, false, false
+}
+
+func (connCtx *SshConnContext) feedRequests(out chan<- *ssh.Request, initial []*ssh.Request, rest <-chan *ssh.Request) {
+	defer close(out)
+	send := func(req *ssh.Request) bool {
+		select {
+		case out <- req:
+			return true
+		case <-connCtx.context.Done():
+			return false
+		}
+	}
+	for _, req := range initial {
+		if !send(req) {
+			return
+		}
+	}
+	for {
+		select {
+		case <-connCtx.context.Done():
+			return
+		case req, ok := <-rest:
+			if !ok {
+				return
+			}
+			if !send(req) {
+				return
+			}
+		}
+	}
 }
 
 func (connCtx *SshConnContext) signalHandler(listener net.Conn) {
@@ -147,35 +193,55 @@ func (connCtx *SshConnContext) handleRequests(requests <-chan *ssh.Request) {
 		}
 		switch req.Type {
 		case "shell":
-			if len(req.Payload) == 0 {
-				_ = req.Reply(true, nil)
+			if len(req.Payload) != 0 {
+				_ = req.Reply(false, nil)
+				break
+			}
+			_ = req.Reply(true, nil)
+			if !connCtx.Interactive {
+				connCtx.EventBus.PublishSync(ClientExecEvent, NewExecEvent(true, nil))
 			}
 		case "pty-req":
+			_, _, dims, err := parsePtyRequest(req.Payload)
+			if err != nil {
+				log.Printf("(%v) Invalid pty-req: %v", connCtx.User, err)
+				_ = req.Reply(false, nil)
+				break
+			}
 			connCtx.Interactive = true
 			if !hasPty {
 				hasPty = true // then create for it!
 				connCtx.EventBus.PublishSync(ClientExecEvent, NewExecEvent(false, nil))
 			}
-			termLen := req.Payload[3]
-			connCtx.EventBus.Publish(ClientResizeEvent, NewResizeEvent(req.Payload[termLen+4:]))
+			connCtx.EventBus.Publish(ClientResizeEvent, NewResizeEvent(dims))
 			_ = req.Reply(true, nil)
 		case "window-change":
-			connCtx.EventBus.Publish(ClientResizeEvent, NewResizeEvent(req.Payload))
+			if len(req.Payload) >= 8 {
+				connCtx.EventBus.Publish(ClientResizeEvent, NewResizeEvent(req.Payload[:8]))
+			}
 		case "subsystem":
-			_ = req.Reply(true, nil)
 			err := connCtx.handleSubsystemRequest(req)
 			if err != nil {
 				log.Println("Failed to handle subsystem request:", err)
+				_ = req.Reply(false, nil)
+				break
 			}
+			_ = req.Reply(true, nil)
 		case "exec":
-			command_len := binary.BigEndian.Uint32(req.Payload[0:4])
-			if int(command_len) > len(req.Payload) || command_len > 1024 {
+			if len(req.Payload) < 4 {
+				_ = req.Reply(false, nil)
+				break
+			}
+			command_len := binary.BigEndian.Uint32(req.Payload[:4])
+			if int(command_len) > len(req.Payload)-4 || command_len > 1024 {
 				log.Printf("Illegal packet length found from user %v, conn %v", connCtx.User, connCtx.Conn)
+				_ = req.Reply(false, nil)
 				return
 			}
 			cmd_s := string(req.Payload[4 : 4+command_len])
 			cmd := strings.Split(cmd_s, " ")
-			connCtx.EventBus.Publish(ClientExecEvent, NewExecEvent(true, cmd))
+			_ = req.Reply(true, nil)
+			connCtx.EventBus.PublishSync(ClientExecEvent, NewExecEvent(true, cmd))
 		default:
 			log.Printf("(%v) Unknown request type: %v", connCtx.User, req.Type)
 			_ = req.Reply(false, nil)
@@ -184,8 +250,11 @@ func (connCtx *SshConnContext) handleRequests(requests <-chan *ssh.Request) {
 }
 
 func (connCtx *SshConnContext) handleSubsystemRequest(req *ssh.Request) error {
-	nameLen := binary.BigEndian.Uint32(req.Payload[0:4])
-	if nameLen > 32 {
+	if len(req.Payload) < 4 {
+		return fmt.Errorf("illegal subsystem packet from user %v, conn %v", connCtx.User, connCtx.Conn)
+	}
+	nameLen := binary.BigEndian.Uint32(req.Payload[:4])
+	if nameLen > 32 || int(nameLen) > len(req.Payload)-4 {
 		return fmt.Errorf("illegal packet length found from user %v, conn %v", connCtx.User, connCtx.Conn)
 	}
 	name := string(req.Payload[4 : 4+nameLen])
@@ -194,6 +263,7 @@ func (connCtx *SshConnContext) handleSubsystemRequest(req *ssh.Request) error {
 }
 
 type PtySession struct {
+	mu              sync.Mutex
 	connCtx         *SshConnContext
 	containerId     string
 	lastCloseHandle func()
@@ -211,6 +281,9 @@ func (connCtx *SshConnContext) registerEvents(containerTemplate *daemon.Containe
 		err := pty.onPtyEvent(event, containerTemplate)
 		if err != nil {
 			log.Printf("(%v) Connection closed, message: %v", connCtx.User, err)
+			if connCtx.Conn != nil {
+				_ = (*connCtx.Conn).Close()
+			}
 			return
 		}
 	}
@@ -230,15 +303,17 @@ func (connCtx *SshConnContext) registerEvents(containerTemplate *daemon.Containe
 }
 
 func (ptys *PtySession) onPtyEvent(evt *daemon.ServerEvent, containerTemplate *daemon.ContainerConfig) error {
+	ptys.mu.Lock()
+	defer ptys.mu.Unlock()
+
 	connCtx := ptys.connCtx
 	et := evt.Type()
 	if et == ClientPipeBrokenEvent {
 		execId := BrokenPipeEvent(evt)
-		if execId == *ptys.lastExecId {
+		if ptys.lastExecId != nil && execId == *ptys.lastExecId {
 			return fmt.Errorf("pipe is broken: %v", execId)
-		} else {
-			log.Printf("(%v) Pty exec switch detected.", connCtx.User)
 		}
+		log.Printf("(%v) Pty exec switch detected.", connCtx.User)
 	} else if et == ClientExecEvent {
 		silent, exec := ExecEvent(evt)
 		if !silent {
@@ -250,6 +325,7 @@ func (ptys *PtySession) onPtyEvent(evt *daemon.ServerEvent, containerTemplate *d
 		ptys.lastExecId = nil // avoid closing connection
 		if ptys.lastCloseHandle != nil {
 			ptys.lastCloseHandle()
+			ptys.lastCloseHandle = nil
 		}
 		closeHandle, execId, err := connCtx.RedirectToContainer(ptys.containerId, exec)
 		if err != nil {

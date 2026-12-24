@@ -3,6 +3,7 @@ package sshd
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"time"
@@ -19,28 +20,37 @@ type sshTTY struct {
 	windowSize tcell.WindowSize
 }
 
-func (connCtx *SshConnContext) initMenu(reqs chan *ssh.Request) error {
-	conn := *connCtx.Conn
-	var windowSize tcell.WindowSize
-	var term string
-	var reqToReplay = make([]*ssh.Request, 0)
-	for req := range reqs {
-		reqToReplay = append(reqToReplay, req)
-		if req.Type != "pty-req" {
-			continue
-		}
-		n := binary.BigEndian.Uint32(req.Payload)
-		start := 4
-		end := start + int(n)
-		term = string(req.Payload[start:end])
+func parsePtyRequest(payload []byte) (term string, windowSize tcell.WindowSize, resizePayload []byte, err error) {
+	if len(payload) < 4 {
+		return "", tcell.WindowSize{}, nil, fmt.Errorf("pty-req payload too short")
+	}
+	n := binary.BigEndian.Uint32(payload[:4])
+	start := 4
+	if uint64(n) > uint64(len(payload)-start) {
+		return "", tcell.WindowSize{}, nil, fmt.Errorf("invalid terminal name length")
+	}
+	end := start + int(n)
+	if len(payload)-end < 8 {
+		return "", tcell.WindowSize{}, nil, fmt.Errorf("missing terminal dimensions")
+	}
+	term = string(payload[start:end])
+	windowSize = tcell.WindowSize{
+		Width:  int(binary.BigEndian.Uint32(payload[end : end+4])),
+		Height: int(binary.BigEndian.Uint32(payload[end+4 : end+8])),
+	}
+	if len(payload)-end >= 16 {
+		windowSize.PixelWidth = int(binary.BigEndian.Uint32(payload[end+8 : end+12]))
+		windowSize.PixelHeight = int(binary.BigEndian.Uint32(payload[end+12 : end+16]))
+	}
+	resizePayload = append([]byte(nil), payload[end:end+8]...)
+	return term, windowSize, resizePayload, nil
+}
 
-		windowSize = tcell.WindowSize{
-			Width:       int(binary.BigEndian.Uint32(req.Payload[end : end+4])),
-			Height:      int(binary.BigEndian.Uint32(req.Payload[end+4 : end+8])),
-			PixelWidth:  int(binary.BigEndian.Uint32(req.Payload[end+8 : end+12])),
-			PixelHeight: int(binary.BigEndian.Uint32(req.Payload[end+12 : end+16])),
-		}
-		break
+func (connCtx *SshConnContext) initMenu(ptyReq *ssh.Request) error {
+	conn := *connCtx.Conn
+	term, windowSize, _, err := parsePtyRequest(ptyReq.Payload)
+	if err != nil {
+		return err
 	}
 	tty := sshTTY{
 		conn, conn, windowSize,
@@ -77,11 +87,6 @@ func (connCtx *SshConnContext) initMenu(reqs chan *ssh.Request) error {
 	if connCtx.User == "" {
 		return errors.New("user quit selection")
 	}
-	go func() {
-		for _, request := range reqToReplay {
-			reqs <- request
-		}
-	}()
 	return nil
 }
 

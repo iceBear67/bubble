@@ -7,6 +7,7 @@ import (
 	"log"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/werbenhu/eventbus"
 	"golang.org/x/crypto/ssh"
 )
@@ -44,7 +45,7 @@ func (connCtx *SshConnContext) RedirectToContainer(
 	}
 	id := execResp.ID
 
-	hijackedResp, err := dockerClient.ContainerExecAttach(sctx.context, id, container.ExecStartOptions{Tty: true})
+	hijackedResp, err := dockerClient.ContainerExecAttach(sctx.context, id, container.ExecStartOptions{Tty: connCtx.Interactive})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to attach instance! %v\n", err)
 	}
@@ -56,7 +57,11 @@ func (connCtx *SshConnContext) RedirectToContainer(
 		_ = hijackedResp.CloseWrite()
 	}()
 	go func() {
-		_, _ = io.Copy(*conn, hijackedResp.Reader)
+		if connCtx.Interactive {
+			_, _ = io.Copy(*conn, hijackedResp.Reader)
+		} else {
+			_, _ = stdcopy.StdCopy(*conn, *conn, hijackedResp.Reader)
+		}
 		connCtx.EventBus.Publish(ClientPipeBrokenEvent, NewBrokenPipeEvent(id))
 		(*connCtx.Conn).Close()
 	}()
