@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/docker/docker/api/types/container"
 	"golang.org/x/crypto/ssh"
@@ -46,16 +47,15 @@ func (connCtx *SshConnContext) handleConnection(conn net.Conn, sshConfig *ssh.Se
 		connCtx.Conn = &channel
 		connCtx.User = sshConn.User()
 		connCtx.ACLUser = ""
+		connCtx.BypassTUI = false
 		perm := sshConn.Permissions
 		if perm != nil && perm.Extensions != nil {
-			if aclUser, ok := perm.Extensions["user"]; ok {
+			if aclUser, ok := perm.Extensions[permExtUser]; ok {
 				connCtx.ACLUser = aclUser
 			}
+			connCtx.BypassTUI = perm.Extensions[permExtBypassTUI] == "true"
 		}
 
-		// check
-		containerName := connCtx.deriveContainerName()
-		exists, _, _ := daemon.ContainerExists(connCtx.ServerContext.DockerClient, containerName)
 		reqsChan := make(chan *ssh.Request)
 		go func() {
 			defer close(reqsChan)
@@ -69,10 +69,14 @@ func (connCtx *SshConnContext) handleConnection(conn net.Conn, sshConfig *ssh.Se
 				}
 			}
 		}()
-		if !exists {
-			if connCtx.initMenu(reqsChan) != nil {
-				exitHandle()
-				return
+		if !connCtx.BypassTUI {
+			containerName := connCtx.deriveContainerName()
+			exists, _, _ := daemon.ContainerExists(connCtx.ServerContext.DockerClient, containerName)
+			if !exists {
+				if connCtx.initMenu(reqsChan) != nil {
+					exitHandle()
+					return
+				}
 			}
 		}
 		containerId, containerTemplate, err := connCtx.prepareSession()
@@ -194,6 +198,7 @@ func (connCtx *SshConnContext) handleSubsystemRequest(req *ssh.Request) error {
 }
 
 type PtySession struct {
+	mu              sync.Mutex
 	connCtx         *SshConnContext
 	containerId     string
 	lastCloseHandle func()
@@ -230,11 +235,13 @@ func (connCtx *SshConnContext) registerEvents(containerTemplate *daemon.Containe
 }
 
 func (ptys *PtySession) onPtyEvent(evt *daemon.ServerEvent, containerTemplate *daemon.ContainerConfig) error {
+	ptys.mu.Lock()
+	defer ptys.mu.Unlock()
 	connCtx := ptys.connCtx
 	et := evt.Type()
 	if et == ClientPipeBrokenEvent {
 		execId := BrokenPipeEvent(evt)
-		if execId == *ptys.lastExecId {
+		if ptys.lastExecId != nil && execId == *ptys.lastExecId {
 			return fmt.Errorf("pipe is broken: %v", execId)
 		} else {
 			log.Printf("(%v) Pty exec switch detected.", connCtx.User)

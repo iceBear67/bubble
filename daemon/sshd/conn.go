@@ -18,6 +18,7 @@ type SshConnContext struct {
 	cancel        context.CancelFunc
 	User          string
 	ACLUser       string
+	BypassTUI     bool
 	Conn          *ssh.Channel
 	Interactive   bool
 }

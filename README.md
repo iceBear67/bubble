@@ -42,7 +42,7 @@ workspace-parent: "workspace"
 global-share-dir: "global"
 
 # An http server that accepts JSON payload POST in {key: "base64 std encoded ssh key", user: "username"}
-# Response should be {"user": "identity name"} and status code 200 to accept the request. Otherwise, the user connection will be rejected.
+# Response should be {"user": "identity name"} (or {"user": "identity name", "bypass_tui": true} to skip TUI and directly get-or-create the container) and status code 200 to accept the request. Otherwise, the user connection will be rejected.
 # This has a lower priority than `keys`
 # Since 0.3
 auth-server: "http://my-auth-server"
@@ -50,6 +50,7 @@ auth-server: "http://my-auth-server"
 # List of allowed SSH keys (~/.sshd/authorized_keys).
 # If empty, anyone can connect.
 # Since 0.2, keys should be named.
+# Prefix a key with OpenSSH option `bypass-tui` (e.g. `bypass-tui ssh-ed25519 ...`) to skip TUI and directly get-or-create the container.
 keys: 
   icybear: 
     - "...."

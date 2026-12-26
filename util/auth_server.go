@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,18 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"golang.org/x/crypto/ssh"
 )
+
+const authKeyOptBypassTUI = "bypass-tui"
+
+type authorizedKey struct {
+	key       ssh.PublicKey
+	bypassTUI bool
+}
+
+type authResponse struct {
+	User      string `json:"user"`
+	BypassTUI bool   `json:"bypass_tui,omitempty"`
+}
 
 func main() {
 	root := flag.String("root", "", "root directory containing user public key files")
@@ -73,14 +86,17 @@ func main() {
 		}
 
 		mu.RLock()
-		user, ok := matchKey(users, incomingKey)
+		user, bypassTUI, ok := matchKey(users, incomingKey)
 		mu.RUnlock()
 
 		if ok {
-			resp := map[string]string{"user": user}
+			resp := authResponse{
+				User:      user,
+				BypassTUI: bypassTUI,
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(resp)
-			log.Printf("auth ok: user=%s key=%s...", user, req.Key[:16])
+			log.Printf("auth ok: user=%s bypass_tui=%t key=%s...", user, bypassTUI, req.Key[:16])
 			return
 		}
 
@@ -95,19 +111,19 @@ func main() {
 }
 
 // matchKey iterates the users map looking for a matching public key.
-func matchKey(users map[string][]ssh.PublicKey, incomingKey ssh.PublicKey) (string, bool) {
+func matchKey(users map[string][]authorizedKey, incomingKey ssh.PublicKey) (string, bool, bool) {
 	for name, allowedKeys := range users {
 		for _, allowedKey := range allowedKeys {
-			if bytes.Equal(allowedKey.Marshal(), incomingKey.Marshal()) {
-				return name, true
+			if bytes.Equal(allowedKey.key.Marshal(), incomingKey.Marshal()) {
+				return name, allowedKey.bypassTUI, true
 			}
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // startWatcher monitors rootDir for file changes and hot-reloads the users map.
-func startWatcher(rootDir string, users map[string][]ssh.PublicKey, mu *sync.RWMutex) {
+func startWatcher(rootDir string, users map[string][]authorizedKey, mu *sync.RWMutex) {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		log.Printf("warning: failed to create file watcher (hot-reload disabled): %v", err)
@@ -174,8 +190,8 @@ func startWatcher(rootDir string, users map[string][]ssh.PublicKey, mu *sync.RWM
 
 // loadUsers scans rootDir for files (one per user), where each file
 // contains one SSH public key per line. The filename becomes the identity name.
-func loadUsers(rootDir string) (map[string][]ssh.PublicKey, error) {
-	users := make(map[string][]ssh.PublicKey)
+func loadUsers(rootDir string) (map[string][]authorizedKey, error) {
+	users := make(map[string][]authorizedKey)
 
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
@@ -201,18 +217,21 @@ func loadUsers(rootDir string) (map[string][]ssh.PublicKey, error) {
 		}
 
 		lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-		var keys []ssh.PublicKey
+		var keys []authorizedKey
 		for _, line := range lines {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			parsedKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+			parsedKey, _, options, _, err := ssh.ParseAuthorizedKey([]byte(line))
 			if err != nil {
 				log.Printf("warning: failed to parse key in user file %s: %v", name, err)
 				continue
 			}
-			keys = append(keys, parsedKey)
+			keys = append(keys, authorizedKey{
+				key:       parsedKey,
+				bypassTUI: slices.Contains(options, authKeyOptBypassTUI),
+			})
 		}
 
 		if len(keys) > 0 {

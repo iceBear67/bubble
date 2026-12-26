@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/docker/docker/api/types/container"
@@ -135,19 +136,45 @@ func loadPrivateKey(path string) ssh.Signer {
 	return private
 }
 
+const (
+	permExtUser         = "user"
+	permExtBypassTUI    = "bypass_tui"
+	authKeyOptBypassTUI = "bypass-tui"
+)
+
+type configuredKey struct {
+	key       ssh.PublicKey
+	bypassTUI bool
+}
+
 type pkcb = func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error)
 
+func buildAuthPermissions(user string, bypassTUI bool) *ssh.Permissions {
+	extensions := map[string]string{
+		permExtUser: user,
+	}
+	if bypassTUI {
+		extensions[permExtBypassTUI] = "true"
+	}
+	return &ssh.Permissions{
+		Extensions: extensions,
+	}
+}
+
 func setupSSHConfig(private ssh.Signer, config *daemon.Config) *ssh.ServerConfig {
-	namedKeys := make(map[string][]ssh.PublicKey)
+	namedKeys := make(map[string][]configuredKey)
 	for k, v := range config.Keys {
-		keys := make([]ssh.PublicKey, 0)
+		keys := make([]configuredKey, 0)
 		for i := range v {
-			result, _, _, _, err := ssh.ParseAuthorizedKey([]byte(v[i]))
+			result, _, options, _, err := ssh.ParseAuthorizedKey([]byte(v[i]))
 			if err != nil {
 				log.Printf("Failed to parse public key: %v", err)
 				continue
 			}
-			keys = append(keys, result)
+			keys = append(keys, configuredKey{
+				key:       result,
+				bypassTUI: slices.Contains(options, authKeyOptBypassTUI),
+			})
 		}
 		namedKeys[k] = keys
 	}
@@ -215,7 +242,8 @@ func authRemoteConfiguredKeypair(authServer string) pkcb {
 			return nil, err
 		}
 		var resp struct {
-			User string `json:"user"`
+			User      string `json:"user"`
+			BypassTUI bool   `json:"bypass_tui"`
 		}
 		err = json.Unmarshal(body, &resp)
 		if err != nil {
@@ -225,29 +253,21 @@ func authRemoteConfiguredKeypair(authServer string) pkcb {
 			log.Println("auth server returned empty user for key", base64.StdEncoding.EncodeToString(key.Marshal()))
 			return nil, fmt.Errorf("auth server returned empty user")
 		}
-		return &ssh.Permissions{
-			Extensions: map[string]string{
-				"user": resp.User,
-			},
-		}, nil
+		return buildAuthPermissions(resp.User, resp.BypassTUI), nil
 	}
 }
 
-func authConfiguredKeypair(namedKeys map[string][]ssh.PublicKey) pkcb {
+func authConfiguredKeypair(namedKeys map[string][]configuredKey) pkcb {
 	return func(conn ssh.ConnMetadata, incomingKey ssh.PublicKey) (*ssh.Permissions, error) {
 		for name, allowedKeys := range namedKeys {
 			for i := range allowedKeys {
-				key := allowedKeys[i]
-				if key == nil {
+				entry := allowedKeys[i]
+				if entry.key == nil {
 					println("key is null")
 					continue
 				}
-				if bytes.Equal(key.Marshal(), incomingKey.Marshal()) {
-					return &ssh.Permissions{
-						Extensions: map[string]string{
-							"user": name,
-						},
-					}, nil
+				if bytes.Equal(entry.key.Marshal(), incomingKey.Marshal()) {
+					return buildAuthPermissions(name, entry.bypassTUI), nil
 				}
 			}
 		}
